@@ -42,6 +42,11 @@ test_sso_instance_id = "app-test-instance-id"
 test_sso_application_arn = (
     f"arn:aws:sso::{AWS_ACCOUNT_NUMBER}:application/sagemaker/apl-test"
 )
+test_compilation_job = "test-compilation-job"
+test_compilation_job_arn = f"arn:aws:sagemaker:{AWS_REGION_EU_WEST_1}:{AWS_ACCOUNT_NUMBER}:compilation-job/{test_compilation_job}"
+compilation_kms_key_arn = (
+    f"arn:aws:kms:{AWS_REGION_EU_WEST_1}:{AWS_ACCOUNT_NUMBER}:key/{uuid4()}"
+)
 
 make_api_call = botocore.client.BaseClient._make_api_call
 
@@ -174,6 +179,25 @@ def mock_make_api_call(self, operation_name, kwarg):
             "AuthMode": "SSO",
             "SingleSignOnManagedApplicationInstanceId": test_sso_instance_id,
             "SingleSignOnApplicationArn": test_sso_application_arn,
+        }
+    if operation_name == "ListCompilationJobs":
+        return {
+            "CompilationJobSummaries": [
+                {
+                    "CompilationJobName": test_compilation_job,
+                    "CompilationJobArn": test_compilation_job_arn,
+                },
+            ]
+        }
+    if operation_name == "DescribeCompilationJob":
+        return {
+            "CompilationJobName": test_compilation_job,
+            "CompilationJobArn": test_compilation_job_arn,
+            "OutputConfig": {
+                "S3OutputLocation": "s3://test-bucket/output",
+                "TargetDevice": "ml_m5",
+                "KmsKeyId": compilation_kms_key_arn,
+            },
         }
 
     return make_api_call(self, operation_name, kwarg)
@@ -465,13 +489,14 @@ class Test_SageMaker_Service:
                 sagemaker_service = SageMaker(audit_info)
 
                 # Check that __threading_call__ was called for _list_tags_for_resource
-                # (one for each resource type: models, notebooks, training jobs, processing jobs, endpoint configs, domains)
+                # (one for each resource type: models, notebooks, training jobs, processing jobs,
+                # compilation jobs, endpoint configs, domains)
                 tag_calls = [
                     c
                     for c in mock_threading_call.call_args_list
                     if c[0][0] == sagemaker_service._list_tags_for_resource
                 ]
-                assert len(tag_calls) == 6
+                assert len(tag_calls) == 7
 
     # Test SageMaker list model package groups
     def test_list_model_package_groups(self):
@@ -502,3 +527,110 @@ class Test_SageMaker_Service:
         with patch("botocore.client.BaseClient._make_api_call", new=mock_access_denied):
             sagemaker = SageMaker(aws_provider)
             assert sagemaker.sagemaker_model_registries == []
+
+    # Test SageMaker list compilation jobs
+    def test_list_compilation_jobs(self):
+        aws_provider = set_mocked_aws_provider([AWS_REGION_EU_WEST_1])
+        sagemaker = SageMaker(aws_provider)
+        assert len(sagemaker.sagemaker_compilation_jobs) == 1
+        compilation_job = sagemaker.sagemaker_compilation_jobs[0]
+        assert compilation_job.name == test_compilation_job
+        assert compilation_job.arn == test_compilation_job_arn
+        assert compilation_job.region == AWS_REGION_EU_WEST_1
+        assert compilation_job.tags == [
+            {"Key": "test", "Value": "test"},
+        ]
+        assert sagemaker.compilation_jobs_list_failed_regions == set()
+
+    # Test SageMaker describe compilation job
+    def test_describe_compilation_job(self):
+        aws_provider = set_mocked_aws_provider([AWS_REGION_EU_WEST_1])
+        sagemaker = SageMaker(aws_provider)
+        compilation_job = sagemaker.sagemaker_compilation_jobs[0]
+        assert compilation_job.output_kms_key_id == compilation_kms_key_arn
+        assert compilation_job.detail_fetch_error is None
+
+    def test_describe_compilation_job_without_kms_key(self):
+        """A described job with no OutputConfig.KmsKeyId is unencrypted, not unknown."""
+        aws_provider = set_mocked_aws_provider([AWS_REGION_EU_WEST_1])
+
+        def mock_no_kms_key(self, operation_name, kwarg):
+            if operation_name == "DescribeCompilationJob":
+                return {
+                    "OutputConfig": {
+                        "S3OutputLocation": "s3://test-bucket/output",
+                        "TargetDevice": "ml_m5",
+                    }
+                }
+            return mock_make_api_call(self, operation_name, kwarg)
+
+        with patch("botocore.client.BaseClient._make_api_call", new=mock_no_kms_key):
+            sagemaker = SageMaker(aws_provider)
+            compilation_job = sagemaker.sagemaker_compilation_jobs[0]
+            assert compilation_job.output_kms_key_id is None
+            assert compilation_job.detail_fetch_error is None
+
+    def test_describe_compilation_job_access_denied(self):
+        """A failed describe must be recorded so the check reports MANUAL, not FAIL."""
+        aws_provider = set_mocked_aws_provider([AWS_REGION_EU_WEST_1])
+
+        def mock_describe_denied(self, operation_name, kwarg):
+            if operation_name == "DescribeCompilationJob":
+                raise botocore.exceptions.ClientError(
+                    {
+                        "Error": {
+                            "Code": "AccessDeniedException",
+                            "Message": "User is not authorized to perform sagemaker:DescribeCompilationJob",
+                        }
+                    },
+                    "DescribeCompilationJob",
+                )
+            return mock_make_api_call(self, operation_name, kwarg)
+
+        with patch(
+            "botocore.client.BaseClient._make_api_call", new=mock_describe_denied
+        ):
+            sagemaker = SageMaker(aws_provider)
+            compilation_job = sagemaker.sagemaker_compilation_jobs[0]
+            assert compilation_job.output_kms_key_id is None
+            assert compilation_job.detail_fetch_error == "ClientError"
+
+    def test_describe_compilation_job_without_output_config(self):
+        aws_provider = set_mocked_aws_provider([AWS_REGION_EU_WEST_1])
+
+        def mock_no_output_config(self, operation_name, kwarg):
+            if operation_name == "DescribeCompilationJob":
+                return {"CompilationJobName": test_compilation_job}
+            return mock_make_api_call(self, operation_name, kwarg)
+
+        with patch(
+            "botocore.client.BaseClient._make_api_call", new=mock_no_output_config
+        ):
+            sagemaker = SageMaker(aws_provider)
+            compilation_job = sagemaker.sagemaker_compilation_jobs[0]
+            assert compilation_job.output_kms_key_id is None
+            assert compilation_job.detail_fetch_error == "OutputConfig not returned"
+
+    def test_list_compilation_jobs_access_denied(self):
+        """A failed list is tracked per region instead of looking like an empty one."""
+        aws_provider = set_mocked_aws_provider([AWS_REGION_EU_WEST_1])
+
+        def mock_list_denied(self, operation_name, kwarg):
+            if operation_name == "ListCompilationJobs":
+                raise botocore.exceptions.ClientError(
+                    {
+                        "Error": {
+                            "Code": "AccessDeniedException",
+                            "Message": "User is not authorized to perform sagemaker:ListCompilationJobs",
+                        }
+                    },
+                    "ListCompilationJobs",
+                )
+            return mock_make_api_call(self, operation_name, kwarg)
+
+        with patch("botocore.client.BaseClient._make_api_call", new=mock_list_denied):
+            sagemaker = SageMaker(aws_provider)
+            assert sagemaker.sagemaker_compilation_jobs == []
+            assert sagemaker.compilation_jobs_list_failed_regions == {
+                AWS_REGION_EU_WEST_1
+            }

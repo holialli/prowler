@@ -18,6 +18,8 @@ class SageMaker(AWSService):
         self.sagemaker_training_jobs = []
         self.sagemaker_processing_jobs = []
         self.processing_jobs_scanned_regions = set()
+        self.sagemaker_compilation_jobs = []
+        self.compilation_jobs_list_failed_regions = set()
         self.sagemaker_domains = []
         self.endpoint_configs = {}
         self.sagemaker_model_registries = []
@@ -28,6 +30,7 @@ class SageMaker(AWSService):
         self.__threading_call__(self._list_models)
         self.__threading_call__(self._list_training_jobs)
         self.__threading_call__(self._list_processing_jobs)
+        self.__threading_call__(self._list_compilation_jobs)
         self.__threading_call__(self._list_endpoint_configs)
         self.__threading_call__(self._list_domains)
         self.__threading_call__(self._list_model_package_groups)
@@ -50,6 +53,9 @@ class SageMaker(AWSService):
             self._describe_processing_job, self.sagemaker_processing_jobs
         )
         self.__threading_call__(
+            self._describe_compilation_job, self.sagemaker_compilation_jobs
+        )
+        self.__threading_call__(
             self._describe_endpoint_config, list(self.endpoint_configs.values())
         )
         self.__threading_call__(self._describe_domain, self.sagemaker_domains)
@@ -65,6 +71,9 @@ class SageMaker(AWSService):
         )
         self.__threading_call__(
             self._list_tags_for_resource, self.sagemaker_processing_jobs
+        )
+        self.__threading_call__(
+            self._list_tags_for_resource, self.sagemaker_compilation_jobs
         )
         self.__threading_call__(
             self._list_tags_for_resource, list(self.endpoint_configs.values())
@@ -201,6 +210,71 @@ class SageMaker(AWSService):
         except Exception as error:
             logger.error(
                 f"{processing_job.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+            )
+
+    def _list_compilation_jobs(self, regional_client):
+        """List SageMaker (Neo) compilation jobs in a region.
+
+        Populates ``self.sagemaker_compilation_jobs`` with `CompilationJob`
+        entries. Regions where ``ListCompilationJobs`` fails are recorded in
+        ``self.compilation_jobs_list_failed_regions`` so checks can report
+        MANUAL instead of treating a failed inventory as an empty one.
+
+        Args:
+            regional_client: Regional SageMaker boto3 client.
+        """
+        logger.info("SageMaker - listing compilation jobs...")
+        try:
+            list_compilation_jobs_paginator = regional_client.get_paginator(
+                "list_compilation_jobs"
+            )
+            for page in list_compilation_jobs_paginator.paginate():
+                for compilation_job in page["CompilationJobSummaries"]:
+                    if not self.audit_resources or (
+                        is_resource_filtered(
+                            compilation_job["CompilationJobArn"], self.audit_resources
+                        )
+                    ):
+                        self.sagemaker_compilation_jobs.append(
+                            CompilationJob(
+                                name=compilation_job["CompilationJobName"],
+                                region=regional_client.region,
+                                arn=compilation_job["CompilationJobArn"],
+                            )
+                        )
+        except Exception as error:
+            self.compilation_jobs_list_failed_regions.add(regional_client.region)
+            logger.error(
+                f"{regional_client.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
+            )
+
+    def _describe_compilation_job(self, compilation_job):
+        """Describe a SageMaker compilation job and record its output KMS key.
+
+        Reads ``OutputConfig.KmsKeyId`` from ``DescribeCompilationJob`` into
+        ``compilation_job.output_kms_key_id``. A failed call, or a response
+        without ``OutputConfig``, sets ``compilation_job.detail_fetch_error``
+        so the consuming check reports MANUAL rather than a false PASS or FAIL.
+
+        Args:
+            compilation_job: CompilationJob model to enrich in-place.
+        """
+        logger.info("SageMaker - describing compilation job...")
+        try:
+            regional_client = self.regional_clients[compilation_job.region]
+            describe_compilation_job = regional_client.describe_compilation_job(
+                CompilationJobName=compilation_job.name
+            )
+            if "OutputConfig" not in describe_compilation_job:
+                compilation_job.detail_fetch_error = "OutputConfig not returned"
+                return
+            compilation_job.output_kms_key_id = describe_compilation_job[
+                "OutputConfig"
+            ].get("KmsKeyId")
+        except Exception as error:
+            compilation_job.detail_fetch_error = error.__class__.__name__
+            logger.error(
+                f"{compilation_job.region} -- {error.__class__.__name__}[{error.__traceback__.tb_lineno}]: {error}"
             )
 
     def _describe_notebook_instance(self, notebook_instance):
@@ -637,6 +711,28 @@ class ProcessingJob(BaseModel):
     region: str
     arn: str
     image_uri: Optional[str] = None
+    tags: Optional[list] = []
+
+
+class CompilationJob(BaseModel):
+    """Represents a SageMaker (Neo) compilation job.
+
+    Attributes:
+        name: Compilation job name.
+        region: AWS region where the job lives.
+        arn: Compilation job ARN.
+        output_kms_key_id: ``OutputConfig.KmsKeyId`` from
+            `DescribeCompilationJob`; None when the job sets no key.
+        detail_fetch_error: Set when the job could not be described, so its
+            encryption is unknown rather than absent.
+        tags: Resource tags, populated by `_list_tags_for_resource`.
+    """
+
+    name: str
+    region: str
+    arn: str
+    output_kms_key_id: Optional[str] = None
+    detail_fetch_error: Optional[str] = None
     tags: Optional[list] = []
 
 

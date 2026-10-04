@@ -1,0 +1,45 @@
+{
+  "Provider": "aws",
+  "CheckID": "sagemaker_compilation_job_output_encrypted_with_cmk",
+  "CheckTitle": "SageMaker compilation job output is encrypted with a customer-managed KMS key",
+  "CheckType": [
+    "Software and Configuration Checks/AWS Security Best Practices",
+    "Effects/Data Exposure"
+  ],
+  "ServiceName": "sagemaker",
+  "SubServiceName": "",
+  "ResourceIdTemplate": "",
+  "Severity": "high",
+  "ResourceType": "Other",
+  "ResourceGroup": "ai_ml",
+  "Description": "**Amazon SageMaker compilation jobs** (SageMaker Neo) are assessed for whether the compiled model artifact written to S3 is encrypted with a **customer-managed KMS key**. The finding reflects `OutputConfig.KmsKeyId`: a missing key, or a reference to an AWS-managed `alias/aws/*` key, does not meet the requirement.",
+  "Risk": "Without a **customer-managed KMS key**, compiled model artifacts are encrypted with the AWS-managed S3 key. Access to the artifact is then governed only by S3 and IAM permissions, with no key policy to restrict decryption, no ability to **revoke** or **disable** the key, and no control over **rotation**, weakening the **confidentiality** of proprietary models.",
+  "RelatedUrl": "",
+  "AdditionalURLs": [
+    "https://docs.aws.amazon.com/sagemaker/latest/APIReference/API_OutputConfig.html",
+    "https://docs.aws.amazon.com/sagemaker/latest/APIReference/API_DescribeCompilationJob.html",
+    "https://docs.aws.amazon.com/sagemaker/latest/dg/encryption-at-rest.html"
+  ],
+  "Remediation": {
+    "Code": {
+      "CLI": "aws sagemaker create-compilation-job --compilation-job-name <compilation-job-name> --role-arn <role-arn> --input-config S3Uri=<s3-model-uri>,DataInputConfig=<data-input-config>,Framework=<framework> --output-config S3OutputLocation=<s3-output-uri>,TargetDevice=<target-device>,KmsKeyId=<customer-managed-kms-key-arn> --stopping-condition MaxRuntimeInSeconds=900",
+      "NativeIaC": "",
+      "Other": "1. Create or choose a customer-managed key in AWS KMS and allow the compilation job's execution role to use it\n2. Open Amazon SageMaker > Inference > Compilation jobs\n3. Compilation jobs cannot be modified, so choose Create compilation job (or clone the existing one)\n4. Under Output configuration > Encryption key, select the customer-managed KMS key\n5. Run the job and point deployments at the new artifact\n6. Delete the old unencrypted artifact from S3 when it is no longer needed",
+      "Terraform": ""
+    },
+    "Recommendation": {
+      "Text": "Set `OutputConfig.KmsKeyId` to a **customer-managed KMS key** on every compilation job, with a key policy scoped to the roles that deploy the compiled model and **rotation** enabled. Enforce it with an SCP or IAM condition on `sagemaker:CreateCompilationJob` where possible.",
+      "Url": "https://hub.prowler.com/check/sagemaker_compilation_job_output_encrypted_with_cmk"
+    }
+  },
+  "Categories": [
+    "encryption",
+    "gen-ai"
+  ],
+  "DependsOn": [],
+  "RelatedTo": [
+    "sagemaker_training_jobs_volume_and_output_encryption_enabled",
+    "sagemaker_endpoint_config_kms_encryption_enabled"
+  ],
+  "Notes": "A bare KMS key ID or key ARN is treated as customer-managed, since telling it apart from an AWS-managed key would require a KMS call. Only `alias/aws/*` references are flagged as AWS-managed."
+}
